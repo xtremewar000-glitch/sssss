@@ -1,42 +1,38 @@
-# Builds vpk_tool for Windows and macOS on GitHub's own machines, so nobody needs a Mac.
-# Put this file in your repo as  .github/workflows/build.yml  and set WORKDIR to the folder that holds vpk_tool.py
-# (e.g. tools/vpk_tool).  Then: Actions tab > "Build vpk_tool" > Run workflow  (or push a tag like v1).  Download the files under "Artifacts".
-name: Build vpk_tool
+# Builds vpk_tool.app for macOS (Apple Silicon + Intel) on GitHub's own Macs.
+# Run it: Actions tab > "Build vpk_tool (macOS)" > Run workflow.  Or push a tag like v1 (also makes a Release).
+# Download the zip under "Artifacts" at the bottom of the run page.
+name: Build vpk_tool (macOS)
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-env:
-  WORKDIR: .
+permissions:
+  contents: write
 jobs:
-  windows:
-    runs-on: windows-latest
-    defaults: {run: {working-directory: "${{ env.WORKDIR }}"}}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: "3.12"}
-      - run: python -m pip install -r requirements.txt -r requirements-gpu.txt pyinstaller
-      - run: >
-          python -m PyInstaller --onefile --windowed --add-data "bake_ao.c;." --add-data "bake_ao_win.exe;."
-          --add-data "assets;assets" --collect-all moderngl --collect-all glcontext --collect-all pyopengltk
-          --collect-submodules OpenGL --hidden-import OpenGL.platform.win32 --name vpk_tool vpk_tool.py
-      - uses: actions/upload-artifact@v4
-        with: {name: vpk_tool-windows, path: "${{ env.WORKDIR }}/dist/vpk_tool.exe"}
   macos:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - {os: macos-latest, name: apple-silicon}  # M1 / M2 / M3 Macs
-          - {os: macos-15-intel, name: intel}            # Intel Macs
+          - {os: macos-latest,    name: apple-silicon}   # M1 / M2 / M3 / M4 Macs
+          - {os: macos-15-intel,  name: intel}           # Intel Macs
     runs-on: ${{ matrix.os }}
-    defaults: {run: {working-directory: "${{ env.WORKDIR }}"}}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: chmod +x build_mac.sh && ./build_mac.sh
-      # a quick look at what OpenGL the runner gives (informational; the runner has no real GPU, so this may fail)
-      - run: python3 gl_viewport.py info || true
+      - name: Check Tk is present
+        run: python3 -c "import tkinter; print('Tk', tkinter.TkVersion)"
+      - name: Build
+        run: chmod +x build_mac.sh && ./build_mac.sh
+      - name: Rename zip per chip
+        run: mv dist/vpk_tool-mac.zip dist/vpk_tool-macos-${{ matrix.name }}.zip
       - uses: actions/upload-artifact@v4
-        with: {name: "vpk_tool-macos-${{ matrix.name }}", path: "${{ env.WORKDIR }}/dist/vpk_tool-mac.zip"}
+        with:
+          name: vpk_tool-macos-${{ matrix.name }}
+          path: dist/vpk_tool-macos-${{ matrix.name }}.zip
+      - name: Attach to Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/vpk_tool-macos-${{ matrix.name }}.zip
