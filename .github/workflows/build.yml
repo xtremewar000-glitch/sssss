@@ -25,14 +25,16 @@ jobs:
         run: python3 -c "import tkinter; print('Tk', tkinter.TkVersion)"
       - name: Build
         run: chmod +x build_mac.sh && ./build_mac.sh
-      - name: Rename zip per chip
-        run: mv dist/vpk_tool-mac.zip dist/vpk_tool-macos-${{ matrix.name }}.zip
+      - name: Make a .dmg (survives copying between computers; a plain .zip does not on Windows)
+        run: |
+          mkdir dmgroot && cp -R dist/vpk_tool.app dmgroot/ && ln -s /Applications dmgroot/Applications
+          hdiutil create -volname vpk_tool -srcfolder dmgroot -ov -format UDZO dist/vpk_tool-macos-${{ matrix.name }}.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: vpk_tool-macos-${{ matrix.name }}
-          path: dist/vpk_tool-macos-${{ matrix.name }}.zip
+          path: dist/vpk_tool-macos-${{ matrix.name }}.dmg
       - name: Attach to Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/vpk_tool-macos-${{ matrix.name }}.zip
+          files: dist/vpk_tool-macos-${{ matrix.name }}.dmg
