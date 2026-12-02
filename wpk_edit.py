@@ -406,23 +406,33 @@ class Pack:
 
     def __init__(self):
         self.path = None
+        self.fmt = "wpk3"                 # what the file on disk was: "wpk3", or "wpkz" (saved back the same way)
         self.chunk_size = 0.0
         self.tex = []                 # dicts: name, w, h, fmt, raw (b"" = borrowed from the stock pack)
         self.chunks = []
 
     # ---- reading
     @classmethod
-    def load(cls, path):
+    def load(cls, path, pool_path=None):
         try:
             with open(path, "rb") as fh:
                 b = fh.read()
+            was_z = b[:4] == b"WPKZ"
+            if was_z:                         # compressed pack: expand to the WPK3 bytes it stands for (needs its .pool file)
+                import wpkz
+                try:
+                    b = wpkz.unpack(path, pool_path or wpkz.find_pool(path))
+                except wpkz.WpkzError as ex:
+                    raise EditError("%s is a WPKZ pack and could not be expanded: %s" % (os.path.basename(path), ex))
             magic, nt, nc, nb, cs, to, co, bo = struct.unpack_from("<4sIIIfIII", b, 0)
         except (OSError, struct.error) as ex:
             raise EditError("Cannot read %s: %s" % (os.path.basename(path), ex))
         if magic != b"WPK3":
-            raise EditError("%s is not a WPK3 car pack." % os.path.basename(path))
+            kind = {b"WPK2": " (that is a map pack, not a car)", b"WPK1": " (that is an older map-style pack, not a car)"}.get(magic, "")
+            raise EditError("%s is not a WPK3 car pack: it starts with %r, %d bytes%s." % (os.path.basename(path), magic, len(b), kind))
         p = cls()
         p.path, p.chunk_size = path, cs
+        p.fmt = "wpkz" if was_z else "wpk3"
         try:
             for i in range(nt):
                 nm, w, h, fmt, off, sz = struct.unpack_from("<48sHHIII", b, to + 64 * i)
@@ -486,10 +496,18 @@ class Pack:
                            tex_off, chunk_off, batch_off)
         return bytes(head + tex_tbl + chunk_tbl + batch_tbl + blob)
 
-    def save(self, path, backup=True):
-        """write the pack; an existing file is kept once as <file>.bak"""
+    def save(self, path, backup=True, fmt=None):
+        """write the pack; an existing file is kept once as <file>.bak. fmt "wpk3" / "wpkz" (default: the format it
+        was opened in). WPKZ is written self-contained: plain zstd blocks, no pool file needed."""
         self.check()
         data = self.to_bytes()
+        fmt = fmt or self.fmt
+        if fmt == "wpkz":
+            import wpkz
+            try:
+                data = wpkz.pack(data)
+            except wpkz.WpkzError as ex:
+                raise EditError("Cannot write a WPKZ pack: %s" % ex)
         bak = False
         if backup and os.path.isfile(path) and not os.path.exists(path + ".bak"):
             shutil.copy2(path, path + ".bak")
@@ -499,6 +517,7 @@ class Pack:
             fh.write(data)
         os.replace(tmp, path)
         self.path = path
+        self.fmt = fmt
         return dict(bytes=len(data), bak=bak)
 
     # ---- looking

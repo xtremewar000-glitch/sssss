@@ -1,0 +1,56 @@
+WPKZ support (added in this build)
+==================================
+Open a WPKZ car pack (e.g. aud_RS4.wpk) like any other pack. The tool finds its .pool file by itself: the name in the
+pack header (../wpkz.pool), otherwise any *.pool in the pack's folder or the folder above whose id matches (so a renamed
+wpkz_1.pool works). Needs `pip install zstandard` (already in requirements.txt).
+Pack.load(path, pool_path=None) also takes an explicit pool.
+Saving: Pack.save(path, fmt=None) writes the format the pack was opened in (Pack.fmt = 'wpk3' or 'wpkz'); pass fmt='wpk3' or
+fmt='wpkz' to choose. A WPKZ save is self-contained (no pool).
+
+Format, as reverse-engineered from aud_RS4.wpk + wpkz_1.pool (pool header: WPZP, ver 1, id = the pack's header id)
+  block kind = codec (bits 0-7: 0 raw, 1 zlib, 3 zstd) | filter (bits 8-15) | ignored flags
+  filter 0 none; 1 byte-transpose, stride = extra (vertex stride 32); 2 and 3 transpose + byte delta; 4 int16 low/high
+  planes + delta (index buffers); 5 16bpp texture tiles.
+  Textures are stored as 4x4 tiles and untiled to raster rows after assembly.
+  Texture block = 4 sub-streams (zstd or zlib each): tags, palette colours, 2-bit indices, raw tiles.
+    Tile tags (confirmed from the game's loader in libwmmt.so): low 5 bits n = colours stored, bits 5-6 mode.
+      n 0-4, mode 0: literal palette (n=1 solid, no index bytes). n >= 5 (to 16): raw 32-byte tile from stream 3.
+      mode 1 (tags 35/36) and mode 2 (tag 67) need n = 3 (or 4 for mode 1): words 0,1 are real colours, the others are
+      RESIDUALS added (per channel, modulo its width) to a predicted colour: mode 1 colour2 = (2*c0+c1+1)/3, colour3 =
+      (c0+2*c1+1)/3; mode 2 colour2 = (c0+c1+1)/2.  Indices are 2 bits per pixel, LSB first (index 3 unused when n = 3).
+    Block `kind` bits 24-31 = pixel format: 0 RGB565, 1 ARGB4444, 2 RGBA5551 (channel shifts/widths in wpkz._CH).
+    Sub-stream size fields: bit 31 = stored as is. `extra` for textures = texture width (the game untiles while decoding).
+    Filter 3 = byte transpose, then each record is a 32-bit-word delta of the previous record (not a byte cumsum).
+Verified on aud_RS4: all 194 in-file texture blocks decode and consume every sub-stream exactly with the game rules; the
+pool-held blocks and the 95 batches were verified by the previous build. The tile rules are now the game's own.
+
+REPACKING (v30)
+===============
+  python3 wpkz.py unpack <pack.wpk> <out.wpk3> [pool]     python3 wpkz.py pack <in.wpk3> <out.wpk>     python3 wpkz.py check <pack.wpk>
+  wpkz.pack() cuts the WPK3 into 64 KB blocks, zstd-compresses each (stored raw when that does not help), identical blocks are
+  stored once. Header: version 2, pool id 0, no pool name; every block is in the file. No filters and no texture codec are used,
+  so textures stay raster and buffers stay unfiltered: the pack is bigger than the game's own encoder would make but lossless
+  (aud_RS4: 27.6 MB -> 1.9 MB). unpack(pack(x)) == x byte for byte.
+  wpkz.check() applies the game's acceptance rules, read from the validator in libwmmt.so (0x788db0): block size 1..65536,
+  csize 1..0x12000, codec<=3, filter<=5, raw needs csize==usize, codec 2 <=> filter 5, strides/width rules, texture block size a
+  multiple of 4 rows (width*8), pool flag (kind bit 16) only with a pool id, in-file blocks after the table and inside the file,
+  block sizes summing to the header total. All 599 blocks of the original aud_RS4 pass; the repacked file passes.
+  Header: <4s ver u32, total u64, n u32, pool_id u32, name_len u32, 0>, name padded to 8, then n x 24 byte entries
+  (usize u32, csize u32, offset u64, kind u32, extra u32). Pool header: 'WPZP', version 1, id (checked when a pool block is read).
+
+CORRECTION (v30): texture-codec blocks (filter 5) are untiled PER BLOCK (extra = texture width). v28/v29 untiled whole textures
+after assembly, which scrambled textures stored as plain blocks (38 of the 73 in aud_RS4: bonnet*, 32x32, 64x64...). Fixed.
+Also: the source of a block is its pool flag (kind bit 16), not "does the offset fit in the file".
+
+VERIFIED AGAINST THE GAME'S OWN CODE (v31)
+  tools/game_check.py loads the Android libwmmt.so into an ARM64 emulator (unicorn; libc replaced by Python) and runs the game's real WPKZ
+  opener (0x77af7c, validator included) and block reader (0x77c774, block decode, zstd, texture codec, filters, pool) on a pack.
+  Results on aud_RS4:
+   - the original pack + wpkz_1.pool: the game's output for all 27,620,556 bytes == wpkz.unpack() byte for byte (so the unpacker,
+     the tile rules and the per-block untile are the game's own behaviour, not a guess);
+   - the repacked pack, with NO pool present: accepted by the game's opener, decoded identically, 300 random partial reads through
+     the game's block cache correct;
+   - 300 randomly corrupted packs: the game's validator rejected 233 and accepted 67; wpkz.check() gave the same verdict on all 300.
+  Still not done: running the full Android app (GL, Java, the car-loading code after the bytes are decoded). The emulation covers the
+  pack layer only. Test one repacked car in the game.
+  python3 tools/game_check.py <libwmmt.so> <pack.wpk> [pool] [--vs ref.wpk3]     (pip install unicorn pyelftools zstandard)
