@@ -194,8 +194,13 @@ def paint(tex, pos, nrm, cov, spec, bounds=None):
     return np.concatenate([np.clip(out, 0, 255), tex[..., 3:4].astype(np.float32)], 2).astype(np.uint8), bool(mode_all)
 
 
+BONNET_TAGS = tuple(range(0x126, 0x12A)) + tuple(range(0x180, 0x189))     # Bonnet A-D and the 0x180.. bonnets (see wpk_edit.tag_name)
+
+
 def paint_slots(pack, tags=None):
-    """every texture that carries body paint: used by the body, mirrors, wings or bonnets (not wheels, glass, plate decals)"""
+    """every texture that carries body paint: used by the body, mirrors, wings or bonnets (not wheels, glass, plate decals).
+    A bonnet's own texture counts even when it is flat (prog 0) and not named body / paint (e.g. per_CAR_Hood): it is still painted
+    in the car's colour in the game, so it needs its p1..p5 copies."""
     out = []
     try:
         main = body_texture(pack)
@@ -210,7 +215,7 @@ def paint_slots(pack, tags=None):
                 n = pack.tex[b.tex]["name"].lower()
                 if re.match(r"p\d:", n) or any(x in n for x in ("_wh", "punch", "window", "_win", "glass", "alfa", "spec", "rubber", "tire", "tyre", "exhaust", "plate", "light", "lamp")):
                     continue
-                if glossy and b.prog == 0 and not any(x in n for x in ("body", "paint")):
+                if glossy and b.prog == 0 and c.tag not in BONNET_TAGS and not any(x in n for x in ("body", "paint")):
                     continue                 # the body is glossy paint: a flat (prog 0) texture like a roof, badges or lamp sheet is not paint
                 out.append(b.tex)
     return out
@@ -255,9 +260,11 @@ def apply_palette(pack, colors=None, stock=None):
     colors = list(colors or DEFAULT_PALETTE)[:5]
     main = body_texture(pack)
     slots = paint_slots(pack, tags=(0, 0x120, 0x121, 0x122, 0x126) + tuple(range(0x180, 0x1A0)))
+    bonnets = set(paint_slots(pack, tags=BONNET_TAGS))                # a bonnet picture of its own (a hood) gets its paints whatever its size, else it stays white
     for i in paint_slots(pack, tags=tuple(range(0x122, 0x12A))):      # the other wings / bonnets: only a small texture (a wing sheet), a full body sheet would add 2.6 MB per paint
-        if i not in slots and pack.tex[i].get("w", 0) * pack.tex[i].get("h", 0) <= 256 * 256:
-            slots.append(i)   # what is on the car by default; other wing / bonnet options keep their texture (each extra paint texture costs 2.6 MB)
+        if i not in slots and (i in bonnets or pack.tex[i].get("w", 0) * pack.tex[i].get("h", 0) <= 256 * 256):
+            slots.append(i)
+    slots += [i for i in sorted(bonnets) if i not in slots]   # what is on the car by default; other wing / bonnet options keep their texture (each extra paint texture costs 2.6 MB)
     if main not in slots:
         slots.insert(0, main)
     allv = np.concatenate([b.V["pos"].astype(np.float32) for c in pack.chunks if c.tag == 0 or 0x120 <= c.tag <= 0x129 or 0x180 <= c.tag <= 0x19F for b in c.batches if len(b.V)])
