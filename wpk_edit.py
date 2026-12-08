@@ -1631,7 +1631,8 @@ def build_tab(parent, root, app=None):
             self.b_parts = ttk.Button(row, text="Select parts in browser", command=self.select_parts)
             self.b_delete = ttk.Button(row, text="Delete…", command=self.delete_selected, style="VPK.Danger.TButton")
             self.b_report = ttk.Button(row, text="Report…", command=self.show_report)
-            for b in (self.b_replace, self.b_add, self.b_export, self.b_parts, self.b_delete):
+            self.b_tint = ttk.Button(row, text="Window tint…", command=self.window_tint)
+            for b in (self.b_replace, self.b_add, self.b_export, self.b_parts, self.b_tint, self.b_delete):
                 b.pack(side="left", padx=(0, 6))
             ttk.Button(row, text="Close", command=self.close).pack(side="right")
             self.b_report.pack(side="right", padx=6)
@@ -1854,6 +1855,42 @@ def build_tab(parent, root, app=None):
             if not self.closed and self.tv.exists(str(slot)):
                 self.tv.selection_set([str(slot)])
                 self.tv.see(str(slot))
+
+        def window_tint(self):
+            """make the windows more (or less) see-through: the alpha of the texels the glass reads, colour kept"""
+            tab = self.tab
+            rows = TM.window_tint_report(tab.pack, tab.stock)
+            if not rows:
+                messagebox.showinfo("Window tint", "No part of this pack draws see-through glass with a picture.", parent=self.win)
+                return
+            usable = [r for r in rows if r[5]]
+            info = "\n".join("%s: %s" % (r[1], ("the glass reads %d texels, up to %d%% opaque now" % (r[3], r[2])) if r[5] else r[6]) for r in rows)
+            if not usable:
+                messagebox.showinfo("Window tint", "Nothing can be changed here.\n\n" + info, parent=self.win)
+                return
+            now = max(r[2] for r in usable)
+            pct = simpledialog.askinteger(
+                "Window tint", info + "\n\nHow opaque should the glass be, in %?  100 = solid, lower = clearer.  Only texels more opaque than this "
+                "are lowered; the colour stays.\nLamp covers that share the picture are lowered too if they are more opaque than this.  Below about 50 % the preview "
+                "shows no tint at all (fully clear); the pack keeps 16 alpha steps.",
+                initialvalue=max(0, int(now * 0.8)), minvalue=0, maxvalue=100, parent=self.win)
+            if pct is None:
+                return
+            tab.snapshot()
+            try:
+                r = TM.set_window_opacity(tab.pack, pct, {u[0] for u in usable}, tab.stock)
+            except Exception as ex:                      # noqa: BLE001 - shown to the person
+                if tab.undo:
+                    tab.undo.pop()
+                tab.log("error", "Window tint failed", str(ex))
+                messagebox.showerror("Window tint", str(ex), parent=self.win)
+                return
+            if not r["textures"]:
+                if tab.undo:
+                    tab.undo.pop()
+                messagebox.showinfo("Window tint", "The glass is already at or below %d %% opaque; nothing changed." % pct, parent=self.win)
+                return
+            tab.edited("window tint %d %% (%s, %d texels)" % (pct, ", ".join(r["textures"]), r["texels"]))
 
         def export_selected(self):
             i = self.single()

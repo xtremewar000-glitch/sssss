@@ -397,3 +397,106 @@ def impact(pack, cat, idx, path=None, stock=None, action="replace", kits=None):
     elif kits is None and is_stock_path(path or ""):
         lines.append("Aero kits beside this file were not checked.")
     return dict(lines=lines, shared=shared, parts=parts, paint_copies=list(e.paint_copies), kits=kits or [])
+
+
+# ------------------------------------------------------------------------------------------------
+# window tint: how see-through the glass is (the picture's alpha, only where the windows look it up)
+# ------------------------------------------------------------------------------------------------
+def see_through_users(pack):
+    """{texture slot: [Batch]} of the glass draws that have a picture: alpha-blended (flags 1) with the car-blend shader (prog 2).
+    Windows and clear lamp covers.  Not the lamp sprites (prog 0), the glow (additive) or the shadow."""
+    import wpk_edit as E
+    out = {}
+    for c in pack.chunks:
+        if c.tag == E.WPK_SHADOW:
+            continue
+        for b in c.batches:
+            if b.flags & 3 == 1 and b.prog == 2 and b.tex != NO_TEX and 0 <= b.tex < len(pack.tex) and len(b.I) and len(b.V):
+                if "shadow" in pack.tex[b.tex]["name"].lower():
+                    continue
+                out.setdefault(b.tex, []).append(b)
+    return out
+
+
+def tint_texels(batches, rgba):
+    """bool (h, w): the texels of the TINT PATCHES that these draws read.  The glass sheet of a car also holds badges, lamp rings and
+    a lock that the same draw uses; those are detailed pictures.  A window reads a flat patch, so only triangles whose footprint
+    is one single colour count (rows as stored, v = 0 is the first row)."""
+    h, w = rgba.shape[:2]
+    cov = np.zeros((h, w), bool)
+    for b in batches:
+        uv = b.V["uv"].astype(np.float64)
+        px, py = uv[:, 0] * w, uv[:, 1] * h
+        for a, bb, cc in b.I.reshape(-1, 3):
+            xs, ys = px[[a, bb, cc]], py[[a, bb, cc]]
+            x0, x1 = int(np.floor(xs.min())), int(np.ceil(xs.max())) + 1
+            y0, y1 = int(np.floor(ys.min())), int(np.ceil(ys.max())) + 1
+            if x1 - x0 > w // 2 or y1 - y0 > h // 2:           # spans a big part of the picture: not a tint patch
+                continue
+            gx, gy = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
+            d = (ys[1] - ys[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (ys[0] - ys[2])
+            if abs(d) < 1e-12:
+                m = np.zeros(gx.shape, bool)
+            else:
+                l0 = ((ys[1] - ys[2]) * (gx - xs[2]) + (xs[2] - xs[1]) * (gy - ys[2])) / d
+                l1 = ((ys[2] - ys[0]) * (gx - xs[2]) + (xs[0] - xs[2]) * (gy - ys[2])) / d
+                m = (l0 >= 0) & (l1 >= 0) & (1 - l0 - l1 >= 0)
+            iy = np.append(gy[m], np.floor(ys)).astype(np.int64) % h          # plus the texel of each corner
+            ix = np.append(gx[m], np.floor(xs)).astype(np.int64) % w
+            px4 = rgba[iy, ix]
+            if (px4 == px4[0]).all():
+                cov[iy, ix] = True
+    return cov
+
+
+def window_tint_report(pack, stock=None):
+    """[(slot, name, opacity % now (the most opaque tint texel the glass reads), texels, draws, editable, why not)] one per picture
+    that the glass draws use"""
+    rows = []
+    for slot, bs in sorted(see_through_users(pack).items()):
+        t = pack.tex[slot]
+        try:
+            rgba = pack.decode_tex(slot, stock)
+        except Exception:                                     # noqa: BLE001 - reported as not editable
+            rgba = None
+        ok = bool(t["raw"]) and _decodable(t)
+        if not ok:
+            rows.append((slot, t["name"], None, 0, len(bs), False,
+                         "borrowed from the stock pack: replace it with a picture first" if not t["raw"] else "its data is damaged"))
+            continue
+        cov = tint_texels(bs, rgba)
+        n = int(cov.sum())
+        top = int(rgba[..., 3][cov].max()) if n else None
+        rows.append((slot, t["name"], None if top is None else round(top * 100.0 / 255.0), n, len(bs), n > 0,
+                     "" if n else "the windows read no texels of it"))
+    return rows
+
+
+def set_window_opacity(pack, percent, slots=None, stock=None):
+    """make the see-through draws more transparent: every texel they read gets alpha = min(its alpha, percent), the colour is kept.
+    Pictures with no alpha (RGB565) are rewritten with one.  -> dict(textures=[names], texels=n); changes the pack"""
+    import wpk_edit as E
+    from PIL import Image
+    target = int(round(max(0, min(100, percent)) * 255 / 100.0))
+    if target < 255:
+        target = min(240, int(round(target / 16.0)) * 16)       # the pack keeps 4 bits of alpha: the nearest value it can hold
+    names, total = [], 0
+    for slot, bs in see_through_users(pack).items():
+        if slots is not None and slot not in slots:
+            continue
+        t = pack.tex[slot]
+        if not t["raw"] or not _decodable(t):
+            continue
+        rgba = pack.decode_tex(slot, stock).copy()
+        cov = tint_texels(bs, rgba)
+        if not cov.any():
+            continue
+        a = rgba[..., 3]
+        change = cov & (a > target)
+        if not change.any():
+            continue
+        a[change] = target
+        pack.add_texture(t["name"], Image.fromarray(rgba, "RGBA"))
+        names.append(t["name"])
+        total += int(change.sum())
+    return dict(textures=names, texels=total)

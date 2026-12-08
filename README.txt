@@ -289,6 +289,10 @@ Models (WPK) tab - swap a car's 3D parts for your own model   (2nd tab of the wi
     look the car already gives that texture.
   Textures...           add or replace a picture in the pack (made a power of two, at most 512). To use your own picture, add it, then
                         name the material after it (e.g. mywing.tga__paint80 or just mywing.tga).
+                        Window tint...  (button inside Textures) makes the windows clearer: the glass is see-through through the
+                        alpha of a small patch of its picture; this lowers the alpha of just the texels the glass reads (colour kept,
+                        undo works). 100 = solid, lower = clearer; the pack keeps 16 alpha steps, and below about 50 % the preview
+                        shows no tint at all. A white picture does not help: it is opaque, and the dark colour comes from the model.
   Rebuild shadow        makes the car's shadow volume from the new body's footprint (do it after replacing the Body).
   Good to know
   - Use the car's own UV layout when you want the car's paint on your model: Export OBJ shows it. Otherwise give your model its own texture.
