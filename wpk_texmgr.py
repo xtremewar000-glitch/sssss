@@ -411,10 +411,26 @@ def see_through_users(pack):
         if c.tag == E.WPK_SHADOW:
             continue
         for b in c.batches:
-            if b.flags & 3 == 1 and b.prog == 2 and b.tex != NO_TEX and 0 <= b.tex < len(pack.tex) and len(b.I) and len(b.V):
+            # prog 2 = the car-blend glass of a stock car; the body's own alpha-blended draw (prog 0, no reflection) is the window glass
+            # of WPKZ packs.  Only flat tint patches count (tint_texels), so pictures on it (badges, rings) are left alone.
+            if b.flags & 3 == 1 and (b.prog == 2 or (b.prog == 0 and c.tag == 0)) and b.tex != NO_TEX and 0 <= b.tex < len(pack.tex) and len(b.I) and len(b.V):
                 if "shadow" in pack.tex[b.tex]["name"].lower():
                     continue
                 out.setdefault(b.tex, []).append(b)
+    for slot in list(out):                       # a prog 0 draw is glass only when its flat patches are already see-through
+        if all(b.prog == 2 for b in out[slot]):
+            continue
+        t = pack.tex[slot]
+        try:
+            rgba = pack.decode_tex(slot)
+            cov = tint_texels([b for b in out[slot] if b.prog == 0], rgba)
+            glass = bool(cov.any()) and int(rgba[..., 3][cov].min()) < 255
+        except Exception:                        # noqa: BLE001 - not readable: not offered
+            glass = False
+        if not glass:
+            out[slot] = [b for b in out[slot] if b.prog == 2]
+            if not out[slot]:
+                del out[slot]
     return out
 
 

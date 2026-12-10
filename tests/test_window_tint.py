@@ -89,10 +89,29 @@ class WindowTint(unittest.TestCase):
 
     def test_lamp_sprites_are_not_glass(self):
         p = pack_with(texture())
-        for c in p.chunks:
-            for b in c.batches:
-                b.prog = 0                                  # plain lamp sprites: not the glass shader
+        glass = p.chunks[0].batches[-3:]
+        del p.chunks[0].batches[-3:]
+        other = next(c for c in p.chunks if c.tag != 0)
+        other.batches += glass                              # plain lamp sprites (not the body, not the glass shader)
+        for b in glass:
+            b.prog = 0
         self.assertEqual(TM.window_tint_report(p), [])
+
+    def test_body_prog0_glass_of_wpkz_packs(self):
+        p = pack_with(texture())
+        for b in p.chunks[0].batches[-3:]:
+            b.prog = 0                                      # WPKZ packs: the windows are the body's own alpha-blended draw
+        r = TM.window_tint_report(p)
+        self.assertEqual(len(r), 1)
+        self.assertEqual(TM.set_window_opacity(p, 10)["textures"], ["X_glass.dds"])
+        a = np.zeros((256, 256, 4), np.uint8)
+        p2 = pack_with(texture(), flags=1)
+        for b in p2.chunks[0].batches[-3:]:
+            b.prog = 0
+        t = p2.decode_tex(1).copy(); t[..., 3] = 255        # fully opaque picture: not see-through, not glass
+        from PIL import Image as _I
+        p2.add_texture("X_glass.dds", _I.fromarray(t, "RGBA"))
+        self.assertEqual(TM.window_tint_report(p2), [])
 
     def test_borrowed_texture_not_editable(self):
         p = pack_with(texture())

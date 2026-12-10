@@ -71,7 +71,7 @@ class Flow:
     def hide(self, k):
         self.shown[k] = False
         try:
-            k.grid_remove()
+            k.place_forget()
         except tk.TclError:
             pass
         self.layout(force=True)
@@ -84,6 +84,8 @@ class Flow:
         return w if self.limit.winfo_width() > 60 else 0
 
     def layout(self, force=False):
+        """wrap the row.  Every widget is placed at its own x / y: a grid would give a whole column the width of its widest widget
+        (one long checkbox on a second line pushed the buttons of the first line out of the panel, where nothing scrolls sideways)"""
         vis = [k for k in self.kids if self.shown.get(k)]
         avail = self.available()
         sizes = []
@@ -91,13 +93,25 @@ class Flow:
             (l, r), (t, b) = self.pads[k]
             sizes.append((k.winfo_reqwidth() + l + r, k.winfo_reqheight() + t + b))
         pos, _ = flow_layout(sizes, avail)
-        key = (tuple(pos), tuple(id(k) for k in vis))
+        key = (tuple(pos), tuple(id(k) for k in vis), tuple(sizes))
         if key == self.key and not force:
             return
         self.key = key
-        for k, (row, col) in zip(vis, pos):
+        x = y = rowh = 0
+        last = 0
+        widest = 0
+        for k, (row, col), (w, h) in zip(vis, pos, sizes):
+            if row != last:
+                y, x, rowh, last = y + rowh, 0, 0, row
             (l, r), (t, b) = self.pads[k]
-            k.grid(row=row, column=col, padx=(l, r), pady=(t, b), sticky="w")
+            k.place(x=x + l, y=y + t)
+            x += w
+            rowh = max(rowh, h)
+            widest = max(widest, x)
+        try:
+            self.frame.configure(width=max(1, min(widest, avail) if avail > 0 else widest), height=max(1, y + rowh))
+        except tk.TclError:
+            pass
 
 
 class Section:

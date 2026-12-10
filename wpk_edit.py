@@ -1263,9 +1263,9 @@ def _glass_template(pack, body):
             if preset_of(b) == "glass" and b.tex != NO_TEX:
                 return b.tex, b.flags, b.prog, b.pad, b.env, b.spec, b.power
     tex = next((i for i, t in enumerate(pack.tex) if re.search(r"glass|window|lens", t["name"], re.I) and "spec" not in t["name"].lower()), None)
-    if tex is None:
-        return None
     fl, prog, env, spec, pw = pack.preset("glass")
+    if tex is None:                       # hashed texture names (e.g. WPKZ packs): no glass picture to copy, the tint texture is made later
+        return None, fl, prog, 0, env, spec, pw
     return tex, fl, prog, 0, env, spec, pw
 
 
@@ -1281,8 +1281,6 @@ def window_candidates(pack, dark=60, tiny=4.0, above=0.48, tick=None):
     if body is None or not body.batches:
         raise EditError("This car has no body to look at.")
     tpl = _glass_template(pack, body)
-    if tpl is None:
-        raise EditError("The car has no glass material to copy (no glass batch and no texture named glass / lens / window).")
     # every solid piece of the body can hide a pane's outside: the occluders (glass itself does not)
     occ = [b.V["pos"][b.I.reshape(-1, 3)].astype(np.float64) for b in body.batches if len(b.I) and preset_of(b) != "glass"]
     if not occ:
@@ -1431,6 +1429,9 @@ def make_windows_glass(pack, dry=False, tint=GLASS_TINT, panes=None, **kw):
     if dry:
         return rep
     new = []
+    if tint is None and tpl[0] is None:   # the car has no glass picture of its own: use the default tint
+        tint = GLASS_TINT
+        rep["notes"].append("The car has no glass texture of its own: the default tint is used.")
     if tint is not None:
         tpl = (pack.add_texture("window_tint", Image.new("RGBA", (16, 16), tuple(int(x) for x in tint))),) + tuple(tpl[1:])
     for bi, rows in final.items():
@@ -4856,6 +4857,16 @@ def build_tab(parent, root, app=None):
 
         def __init__(self, tab):
             self.t = tab
+            try:
+                import wpk_texmgr as _TM
+                have = [r for r in _TM.window_tint_report(tab.pack, getattr(tab, "stock", None)) if r[3] >= 100 and r[2] is not None and r[2] < 100]
+            except Exception:                  # noqa: BLE001 - the check is only a hint
+                have = []
+            if have and not messagebox.askyesno(
+                    "Windows", "This car already has see-through window glass (%s).\n\nUse Textures > Window tint to change how clear it is. "
+                    "Clear windows would only add a second layer on the leftover dark triangles around the window edges.\n\nContinue anyway?" % have[0][1],
+                    parent=root):
+                return
             tab.live_begin()
             root.configure(cursor="watch")
             root.update_idletasks()

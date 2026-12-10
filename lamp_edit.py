@@ -159,7 +159,13 @@ def find_lamps(pack):
             continue
         for bi, b in enumerate(c.batches):
             T = b.I.reshape(-1, 3).astype(np.int64)
+            plain = keys = None
+            if (b.flags & 3) == 2 and tag not in BOOST_OFF and len(b.I):
+                plain = _plain_keys(c, b)                  # the additive copy that boosts a bulb is part of that bulb, not a lamp of its own
+                keys = _all_keys(b) if plain else None
             for rows in _islands(b):
+                if keys is not None and all(keys[r] in plain for r in rows):
+                    continue
                 P = b.V["pos"][np.unique(T[rows])].astype(np.float64)
                 out.append(Lamp(tag, bi, rows, P.min(0), P.max(0), (tag, bi, int(rows[0]))))
     return out + find_lens(pack, out)
@@ -276,7 +282,7 @@ def copy_lamps(pack, lamps, offset=(0, 0, 0), mirror_x=False, into=None):
             c = pack.chunk(into)
             if c is None:
                 c = pack.set_chunk(into, [])
-            dst = next((x for x in c.batches if x.material() == b.material()), None)
+            dst = next((x for x in c.batches if x.material() == b.material() and x.pad == b.pad), None)
             if dst is None:
                 dst = we.Batch(b.tex, b.flags, b.prog, b.pad, b.env, b.spec, b.power, b.V[:0].copy(), np.zeros(0, "<u2"))
                 c.batches.append(dst)
@@ -549,36 +555,241 @@ def distinct(pieces, others):
 
 
 # ------------------------------------------------------------------------------------------------ colour and strength
+MAX_GLOW = 3.0                         # Glow % goes up to 300: a vertex colour stops at 255, so more light = more layers of the glow
+
+
+def _tri_key(P, t):
+    """one triangle as its three positions, starting from the smallest: a copy with the same winding has the same key, the back
+    face (reversed winding) of a double-sided piece has not"""
+    pts = [tuple(P[i]) for i in t]
+    i = min(range(3), key=lambda j: pts[j])
+    return (pts[i], pts[(i + 1) % 3], pts[(i + 2) % 3])
+
+
+def _tri_keys(b, rows):
+    P = np.round(b.V["pos"].astype(np.float64), 4)
+    T = b.I.reshape(-1, 3).astype(np.int64)
+    return [_tri_key(P, T[r]) for r in rows]
+
+
+BOOST_OFF = (0x110,)                   # garage / menus: the lamps are off there, so there is nothing to brighten
+BOOST_PAD = 0xB5                       # the batch table's spare byte (the game ignores it, stock packs have 0) marks a batch that holds boost copies, so a
+                                       # stock additive glow that happens to share triangles with a lamp is never taken for one
+
+
+def _all_keys(b):
+    return _tri_keys(b, range(len(b.I) // 3))
+
+
+def _boostable(b):
+    """a solid / alpha-blended lamp batch whose light can be raised: not an additive glow (it stacks layers itself), and not the car's
+    paint (prog 1: real cars keep the pop-up headlamp bodies there, an added copy of the paint would only make a glowing panel)"""
+    return (b.flags & 3) != 2 and b.prog != 1
+
+
+def _compat(b, a):
+    """a is an additive batch that can hold the boost copy of the (not additive) batch b: the same texture and material"""
+    return (a.flags & 3) == 2 and a.pad == BOOST_PAD and _boostable(b) and a.tex == b.tex and (a.flags & ~3) == (b.flags & ~3) \
+        and (a.prog, a.env, a.spec, a.power) == (b.prog, b.env, b.spec, b.power)
+
+
+def _plain_keys(c, a):
+    """the triangles (as keys) of the not additive batches of part c that the additive batch a could be a boost copy of"""
+    ks = set()
+    for b in c.batches:
+        if b is not a and len(b.I) and _compat(b, a):
+            ks.update(_all_keys(b))
+    return ks
+
+
+def _boost_rows(pack, lamp):
+    """{batch index: rows} of the boost copies of a bulb / reflector: the same triangles again in an additive batch of its part"""
+    c = pack.chunk(lamp.tag)
+    b = c.batches[lamp.bi]
+    if not _boostable(b) or lamp.tag == 0 or lamp.tag in BOOST_OFF:
+        return {}
+    keys = set(_tri_keys(b, lamp.rows))
+    out = {}
+    for bj, a in enumerate(c.batches):
+        if bj != lamp.bi and len(a.I) and _compat(b, a):
+            rows = [r for r, k in enumerate(_all_keys(a)) if k in keys]
+            if rows:
+                out[bj] = rows
+    return out
+
+
+def _is_boost(pack, lamp):
+    """True for a piece that is only the boost copy of a bulb / reflector (it is not a lamp of its own)"""
+    c = pack.chunk(lamp.tag)
+    b = c.batches[lamp.bi]
+    if (b.flags & 3) != 2 or lamp.tag == 0 or lamp.tag in BOOST_OFF:
+        return False
+    plain = _plain_keys(c, b)
+    return bool(plain) and all(k in plain for k in _tri_keys(b, lamp.rows))
+
+
+def boost_pieces(pack, lamps):
+    """the boost copies of these lamps as pieces, to edit together with the lamps so they stay exactly on them (the lamp list hides them)"""
+    out, taken = [], set()
+    for l in lamps:
+        for bj, rows in _boost_rows(pack, l).items():
+            rows = [r for r in rows if (l.tag, bj, r) not in taken]
+            if not rows:
+                continue
+            taken.update((l.tag, bj, r) for r in rows)
+            a = pack.chunk(l.tag).batches[bj]
+            T = a.I.reshape(-1, 3).astype(np.int64)
+            P = a.V["pos"][np.unique(T[rows])].astype(np.float64)
+            out.append(Lamp(l.tag, bj, np.array(rows, np.int64), P.min(0), P.max(0), (l.tag, bj, int(rows[0]))))
+    return out
+
+
+def boost_info(pack, lamp):
+    """(layers, strength of one layer, 0..1) of the boost copies of a bulb / reflector; (0, 0.0) when it has none"""
+    br = _boost_rows(pack, lamp)
+    c = pack.chunk(lamp.tag)
+    n, per = 0, 0.0
+    for bj, rows in br.items():
+        a = c.batches[bj]
+        vi = np.unique(a.I.reshape(-1, 3).astype(np.int64)[rows])
+        per = max(per, float(a.V["rgba"][vi][:, :3].max()) / 255.0)
+        n = max(n, int(round(len(rows) / max(len(lamp.rows), 1))))
+    return n, per
+
+
+def _drop_rows(b, rows):
+    T = b.I.reshape(-1, 3).astype(np.int64)
+    keep = np.ones(len(T), bool)
+    keep[list(rows)] = False
+    T = T[keep]
+    used, inv = np.unique(T.reshape(-1), return_inverse=True)
+    b.V, b.I = b.V[used].copy(), inv.reshape(-1).astype("<u2")
+
+
+def _drop_boost(pack, lamp):
+    c = pack.chunk(lamp.tag)
+    for bj, rows in _boost_rows(pack, lamp).items():
+        _drop_rows(c.batches[bj], rows)
+    while c.batches and not len(c.batches[-1].I) and c.batches[-1].pad == BOOST_PAD:
+        c.batches.pop()                                    # an emptied boost batch at the end goes
+
+
+def _boost_batch(c, b):
+    for a in c.batches:
+        if _compat(b, a):
+            return a
+    a = we.Batch(b.tex, (b.flags & ~3) | 2, b.prog, BOOST_PAD, b.env, b.spec, b.power, b.V[:0].copy(), np.zeros(0, "<u2"))
+    c.batches.append(a)
+    return a
+
+
+def glow_layers(pack, lamp):
+    """how many copies of itself the lamp has stacked in the same place (1 = a single layer).  A glow (additive) stacks inside its
+    own batch; a bulb / reflector gets its extra layers as an additive copy on top (the boost), counted here too."""
+    b = pack.chunk(lamp.tag).batches[lamp.bi]
+    if (b.flags & 3) != 2:
+        return 1 + boost_info(pack, lamp)[0]
+    n = {}
+    for k in _tri_keys(b, lamp.rows):
+        n[k] = n.get(k, 0) + 1
+    return max(n.values()) if n else 1
+
+
 def lamp_color(pack, lamps):
-    """(r, g, b) 0-255 of the brightest vertex colour among the lamps, and the glow strength 0-1"""
-    cols = []
+    """(r, g, b) 0-255 of the brightest vertex colour among the lamps, and the glow strength (1.0 = 100 %; more when the glow is
+    stacked in several layers, or a bulb / reflector has a boost on top)"""
+    cols, layers, extra = [], 1, 0.0
     for l in lamps:
         b, vi = _verts_of(pack, l)
         cols.append(b.V["rgba"][vi][:, :3].astype(float))
+        if (b.flags & 3) == 2:
+            layers = max(layers, glow_layers(pack, l))
+        else:
+            n, per = boost_info(pack, l)
+            extra = max(extra, n * per)
     if not cols:
         return (255, 255, 255), 1.0
     c = np.concatenate(cols)
     mx = float(c.max()) if len(c) else 255.0
-    return tuple(int(x) for x in (c.mean(0) * (255.0 / max(mx, 1.0)))), mx / 255.0
+    return tuple(int(x) for x in (c.mean(0) * (255.0 / max(mx, 1.0)))), mx / 255.0 * layers + extra
 
 
 def recolor(pack, lamps, tint=None, strength=1.0):
-    """set the vertex colour of lamps: tint = a TINTS name (None = keep the lamp's own colour), strength 0-1 = how bright.
+    """set the vertex colour of lamps: tint = a TINTS name (None = keep the lamp's own colour), strength = how bright (1.0 = 100 %).
     The colour multiplies the lamp's texture, so it tints and dims what the texture already shows; it cannot turn a red lamp
-    texture blue (use flatten() for a plain colour)."""
-    s = float(np.clip(strength, 0.0, 1.0))
+    texture blue (use flatten() for a plain colour).
+    Above 1.0 (up to MAX_GLOW) more light is ADDED to the picture: an additive glow gets extra layers (the same triangles again in the
+    same place), so 200 % is two layers at full colour.  A bulb or reflector (drawn opaque, so a vertex colour cannot go past the
+    texture) stays at full colour and gets the extra as additive copies of itself on top, 200 % = one copy, 300 % = two.  Garage
+    pieces (0x110, lamps off), lens glass and car-paint pieces (prog 1) stay at 100 %.  Layers a lamp already has are replaced.
+    -> the number of layers the lamps have now"""
+    s = float(np.clip(strength, 0.0, MAX_GLOW))
+    lamps = [l for l in lamps if pack.chunk(l.tag).batches[l.bi].pad != BOOST_PAD and not _is_boost(pack, l)]   # a boost copy follows its lamp, it is not set on its own
+    by = {}
     for l in lamps:
-        b, vi = _verts_of(pack, l)
+        by.setdefault((l.tag, l.bi), []).append(l)
+    made = 1
+    for (tag, bi), group in by.items():
+        b = pack.chunk(tag).batches[bi]
+        additive = (b.flags & 3) == 2
+        boostable = _boostable(b) and tag != 0 and tag not in BOOST_OFF
+        if boostable:
+            for l in group:
+                _drop_boost(pack, l)
+        s_ = s if additive else min(s, 1.0)
+        n = int(np.ceil(s_ - 1e-9)) if s_ > 1.0 else 1
+        per = s_ / n
+        nb = int(np.ceil(s - 1.0 - 1e-9)) if boostable and s > 1.0 else 0
+        perb = (s - 1.0) / nb if nb else 0.0
+        made = max(made, n, 1 + nb)
+        T = b.I.reshape(-1, 3).astype(np.int64)
+        keep = np.ones(len(T), bool)
+        mine = []
+        for l in group:                                   # one layer: drop the copies a lamp already has
+            seen, rows = set(), []
+            for r, k in zip(l.rows, _tri_keys(b, l.rows)):
+                if k in seen:
+                    keep[r] = False
+                else:
+                    seen.add(k)
+                    rows.append(int(r))
+            mine.append(np.array(rows, np.int64))
+        newrow = np.cumsum(keep) - 1
+        T = T[keep]
         V = b.V.copy()
         a = V["rgba"]
-        if tint is None:
-            rgb = a[vi][:, :3].astype(float)
-            mx = rgb.max(1, keepdims=True)
-            base = np.where(mx > 0, rgb / np.maximum(mx, 1) * 255.0, 255.0)
-        else:
-            base = np.array(TINTS[tint], float)
-        a[vi, :3] = np.round(base * s).astype(np.uint8)
-        b.V = V
+        pieces = []
+        for rows in mine:
+            Tl = T[newrow[rows]]
+            vi = np.unique(Tl)
+            if tint is None:
+                rgb = a[vi][:, :3].astype(float)
+                mx = rgb.max(1, keepdims=True)
+                base = np.where(mx > 0, rgb / np.maximum(mx, 1) * 255.0, 255.0)
+            else:
+                base = np.array(TINTS[tint], float)
+            a[vi, :3] = np.round(base * per).astype(np.uint8)
+            pieces.append((vi, Tl, base))
+        used, inv = np.unique(T.reshape(-1), return_inverse=True)      # the removed copies' vertices go; the order stays
+        b.V, b.I = V[used].copy(), inv.reshape(-1).astype("<u2")
+        for vi, Tl, base in pieces:
+            vi2 = np.searchsorted(used, vi)
+            loc = np.searchsorted(vi, Tl)
+            for _ in range(n - 1):
+                _append(b, b.V[vi2].copy(), loc)
+            if nb:
+                dst = _boost_batch(pack.chunk(tag), b)
+                Vb = b.V[vi2].copy()
+                Vb["rgba"][:, :3] = np.round(base * perb).astype(np.uint8)
+                if (b.flags & 3) == 0:
+                    # the game adds a boost with SRC_ALPHA x vertex alpha (car_blend / fixed-function programs keep it): a solid
+                    # batch ignores its vertex alpha, so a stock value under 255 would dim the boost for nothing
+                    al = Vb["rgba"][:, 3]
+                    al[al >= 128] = 255
+                for _ in range(nb):
+                    _append(dst, Vb.copy(), loc)
+        pack.chunk(tag).update_bbox()
+    return made
 
 
 def flat_texture(pack):
@@ -603,7 +814,7 @@ def flatten(pack, lamps):
         V = b.V[vi].copy()
         V["uv"] = (0.5, 0.5)
         c = pack.chunk(l.tag)
-        dst = next((x for x in c.batches if x.tex == slot and (x.flags, x.prog, x.env, x.spec, x.power) == (b.flags, b.prog, b.env, b.spec, b.power)), None)
+        dst = next((x for x in c.batches if x.tex == slot and (x.flags, x.prog, x.env, x.spec, x.power, x.pad) == (b.flags, b.prog, b.env, b.spec, b.power, b.pad)), None)
         if dst is None:
             dst = we.Batch(slot, b.flags, b.prog, b.pad, b.env, b.spec, b.power, b.V[:0].copy(), np.zeros(0, "<u2"))
             c.batches.append(dst)
@@ -853,6 +1064,15 @@ HELP = """Lamps  -  move, resize, reshape, add and remove a car's headlights and
    at the same place.  If that part holds one big strip for both sides, only the part inside the lamp's box is moved.
 6. Colour   pick a colour and a glow %, Apply colour.  The colour multiplies the lamp's own texture, so it tints and dims what is
    there; tick "Flat colour" to give the lamp a plain texture (any colour, the texture's detail is lost).
+   Glow % goes up to 300.  100 % is the brightest one layer can be (stock tail glows sit at about 70 %, stop glows at 50 %).  Above 100 %
+   a glow (an additive part: tail glow, stop glow, lamps on) gets extra layers, the same shape stacked in the same place, each added to
+   the picture, so 200 % is two layers.  Apply colour again with another % replaces the layers; 100 % puts it back to one.
+   Bulbs and reflectors are drawn solid, so their own colour cannot go past what the texture shows.  Above 100 % they keep full colour
+   and get the extra light as an added copy of themselves on top (200 % = one copy, 300 % = two): the bulb or reflector itself looks
+   brighter.  The copy is hidden from the list, follows the lamp when you move / resize / turn / mirror / split / delete it, and
+   100 % takes it away again.  Garage pieces (0x110, lamps off), lens glass and pieces drawn with the car's paint (some cars keep the
+   pop-up headlamp bodies there) stay at 100 %.
+   The list's "Tris" count of a stacked lamp is the sum of its layers.
 7. Lens covers   some bodies have a solid dark piece over the headlights.  "Show what would turn to glass" paints it pink in the
    picture; if it also covers black trim, lower "Black below" or "Reach", then "Make it clear glass".  Clear lens pieces already
    in the body show up in the list as "lens" and can be moved, resized or deleted like any lamp.
@@ -942,6 +1162,7 @@ def build_tab(tab_parent, root, app=None, host=None):
             self.v_flat = tk.BooleanVar(value=False)
             self.l_dark, self.l_reach = sv(value="50"), sv(value="1.0")
             self.lens_dry = None
+            self._layers = 1
             self.lens_msg = sv(value="")
             self.build()
             self.set_role()
@@ -1013,8 +1234,10 @@ def build_tab(tab_parent, root, app=None, host=None):
                 row.pack(fill="x", pady=2)
                 ttk.Label(row, text=label, width=9).pack(side="left")
                 for v, n in zip(vars_, names):
-                    ttk.Label(row, text=n).pack(side="left", padx=(6, 1))
-                    ttk.Entry(row, textvariable=v, width=7).pack(side="left")
+                    pair = ttk.Frame(row)                  # the label and its box wrap together
+                    pair.pack(side="left", padx=(6, 0))
+                    ttk.Label(pair, text=n).pack(side="left", padx=(0, 1))
+                    ttk.Entry(pair, textvariable=v, width=7).pack(side="left")
                 ttk.Button(row, text=btn, command=cmd).pack(side="left", padx=8)
                 ws.flow(row)
 
@@ -1036,7 +1259,7 @@ def build_tab(tab_parent, root, app=None, host=None):
             ws.flow(nud1)
             nud2 = line()
             ttk.Checkbutton(nud2, text="Edit both sides", variable=self.v_both).pack(side="left", padx=(0, 4))
-            ttk.Checkbutton(nud2, text="Also the linked part (tail <-> stop, garage <-> on)",
+            ttk.Checkbutton(nud2, text="Also the linked part (tail <-> stop)",
                             variable=self.v_link).pack(side="left", padx=4)
             ws.flow(nud2)
             ops = line()
@@ -1048,12 +1271,16 @@ def build_tab(tab_parent, root, app=None, host=None):
             ttk.Button(ops, text="Split", command=self.do_split).pack(side="left")
             ws.flow(ops)
             col = line()
-            ttk.Label(col, text="Colour").pack(side="left")
-            ttk.Combobox(col, textvariable=self.c_tint, values=["Keep colour"] + list(TINTS), state="readonly", width=12).pack(side="left", padx=4)
-            ttk.Label(col, text="Glow %").pack(side="left", padx=(6, 0))
-            ttk.Entry(col, textvariable=self.c_strength, width=5).pack(side="left", padx=4)
+            c1 = ttk.Frame(col)                            # each label stays with its box when the row wraps
+            c1.pack(side="left")
+            ttk.Label(c1, text="Colour").pack(side="left")
+            ttk.Combobox(c1, textvariable=self.c_tint, values=["Keep colour"] + list(TINTS), state="readonly", width=12).pack(side="left", padx=4)
+            c2 = ttk.Frame(col)
+            c2.pack(side="left", padx=(6, 0))
+            ttk.Label(c2, text="Glow %").pack(side="left")
+            ttk.Entry(c2, textvariable=self.c_strength, width=5).pack(side="left", padx=4)
             ttk.Button(col, text="Apply colour", command=self.do_color).pack(side="left", padx=4)
-            ttk.Checkbutton(col, text="Flat colour (plain, loses the texture's detail)", variable=self.v_flat).pack(side="left", padx=8)
+            ttk.Checkbutton(col, text="Flat colour (loses texture detail)", variable=self.v_flat).pack(side="left", padx=8)
             ws.flow(col)
 
             ad = ws.section("Add a lamp", opened=False).body
@@ -1211,7 +1438,10 @@ def build_tab(tab_parent, root, app=None, host=None):
                 if self.v_link.get() and ls:
                     lk = distinct([x for l in ls for x in linked_pieces(self.pack, l)], ls)
                     lkp = distinct([x for l in pa0 for x in linked_pieces(self.pack, l)], ls + pa0 + lk)
-                res = fn(self.pack, ls + lk, pa0 + lkp)
+                main, side = ls + lk, pa0 + lkp
+                tw = distinct(boost_pieces(self.pack, main), main)          # a bulb's boost copy is edited with it
+                twp = distinct(boost_pieces(self.pack, side), main + tw + side)
+                res = fn(self.pack, main + tw, side + twp)
             except (LampError, we.EditError) as ex:
                 restore(self.pack, snap)
                 if host.undo:
@@ -1328,6 +1558,8 @@ def build_tab(tab_parent, root, app=None, host=None):
                 return
 
             def fn(p, ls, pa):
+                for t in boost_pieces(p, [ls[0]]):
+                    split_at(p, t, 0, x)                                         # the boost copy is cut the same way
                 return split_at(p, ls[0], 0, x)
             self.edit(fn, "Split at X = %.2f (the two halves are now separate lamps)." % x)
 
@@ -1410,7 +1642,7 @@ def build_tab(tab_parent, root, app=None, host=None):
         # ------------------------------------------------------------ colour, lens, other kits
         def do_color(self):
             try:
-                s_ = self.num(self.c_strength, "Glow %", 0, 100) / 100.0
+                s_ = self.num(self.c_strength, "Glow %", 0, MAX_GLOW * 100) / 100.0
             except LampError as ex:
                 self.status.set(str(ex), "error")
                 return
@@ -1424,9 +1656,13 @@ def build_tab(tab_parent, root, app=None, host=None):
                     raise LampError("Pick lamp parts (not lens glass) to colour.")
                 if flat:
                     tg = flatten(p, tg)
-                recolor(p, tg, tint, s_)
+                self._layers = recolor(p, tg, tint, s_)
                 return tg if flat else None
+            self._layers = 1
             self.edit(fn, "Colour set (%s, %d%%%s)." % (tint or "kept", round(s_ * 100), ", flat" if flat else ""))
+            if s_ > 1.0:
+                self.status.set("Glow %d%%: %s" % (round(s_ * 100), ("%d layers stacked in place (extra layers are added to the picture, so more layers = more light; on a bulb or reflector they are an added copy on top)." % self._layers)
+                                                    if self._layers > 1 else "garage pieces (0x110), lens glass and car-paint pieces stay at 100 %, nothing to boost there."))
 
         def lens_params(self):
             return self.num(self.l_dark, "Black below", 0, 255), self.num(self.l_reach, "Reach", 0.1, 3)

@@ -107,6 +107,27 @@ class T(unittest.TestCase):
         t.do_undo()
         self.assertEqual(len(self.host.undo), u)
 
+    def test_colour_above_100_on_a_bulb_through_the_tab(self):
+        t = self.tab()
+        i = next((k for k, l in enumerate(t.lamps) if l.tag == 0x111), None)
+        if i is None:
+            self.skipTest("synthetic pack has no bulb")
+        for b in t.pack.chunk(0x111).batches:
+            b.prog = 2                                              # a lamp material (car_blend), not the car's paint
+        n = len(t.lamps)
+        t.tree.selection_set([str(i)]); t.on_select()
+        t.c_strength.set("200"); t.do_color()
+        self.assertEqual(t._layers, 2)
+        add = [b for b in t.pack.chunk(0x111).batches if (b.flags & 3) == 2]
+        self.assertTrue(add and len(add[0].I))
+        self.assertEqual(len(t.lamps), n)                           # the boost copy is not listed as a lamp
+        j = next(k for k, l in enumerate(t.lamps) if l.tag == 0x111)
+        t.tree.selection_set([str(j)]); t.on_select()
+        t.nudge((0.5, 0, 0))                                        # it moves with the bulb
+        self.assertEqual(len(t.lamps), n)
+        t.do_undo(); t.do_undo()
+        self.assertFalse([b for b in t.pack.chunk(0x111).batches if (b.flags & 3) == 2])
+
     def test_orbit_is_free_and_does_not_snap_back(self):
         t = self.tab()
         t.vp_press(types.SimpleNamespace(x=100, y=100))
